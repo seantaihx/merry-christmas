@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Christmas fireworks — ASCII animation</title>
+<meta name="claude:search" content="An interactive generative ASCII art Christmas story drawn entirely from text characters. Tap to launch a firework that bursts over a big Christmas tree, Santa's sleigh writes Merry Christmas across the sky, tap a present to open it and find a Chinese love letter, then a boy holding a glowing heart is joined by a girl who says it is cold and asks to go home, and through a cottage window he cooks for her and wishes her a merry Christmas. Ends with a watch again button.">
+<style>
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+  html,body{margin:0;height:100%;background:#06080d;color:#cfd3dc;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+  body{display:flex;align-items:center;justify-content:center;padding:8px;box-sizing:border-box}
+  .stage{position:relative;width:min(100%, calc((100vh - 16px) * 1080 / 880))}
+  canvas{display:block;width:100%;height:auto;border-radius:8px;box-shadow:0 12px 40px #000b;cursor:pointer;touch-action:manipulation}
+  canvas:focus-visible{outline:2px solid #ff8fb1;outline-offset:3px}
+  #again{position:absolute;left:50%;bottom:7%;transform:translateX(-50%);font:600 18px inherit;font-family:inherit;
+         background:#ff5c8a;color:#fff;border:0;border-radius:999px;padding:12px 26px;min-height:44px;cursor:pointer;box-shadow:0 6px 20px #0008}
+  #again:hover{background:#ff7099}
+  #again:focus-visible{outline:2px solid #fff;outline-offset:3px}
+  .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+</style>
+</head>
+<body>
+<div class="stage">
+  <canvas id="c" width="1080" height="880" tabindex="0"
+    aria-label="Interactive ASCII Christmas story: a firework, a Christmas tree, Santa, a present with a love letter, and a walk home to a warm kitchen. Tap or press Enter to continue when asked."></canvas>
+  <button id="again" hidden>再看一次</button>
+  <p id="msg" class="sr" aria-live="polite"></p>
+</div>
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = 1080, SCENE_H = 880;
+const COLS = 150, CW = W / COLS, CH = 12, ROWS = Math.floor(SCENE_H / CH);
+const ASPECT = CH / CW;                     // one row is this many columns tall
+const RAMP = " .`:-=+*ox%8#@", RL = RAMP.length;
+const CJK = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", sans-serif';
+
+// world layout, in cells of the fully zoomed-out view
+const TX = COLS / 2, TY = Math.round(ROWS * 0.3), GROUND = Math.round(ROWS * 0.9), BASE = GROUND - 4;
+const TH = BASE - TY, TIER = TH / 4;
+const STAR = { x: TX, y: TY - 3 };
+const Z0 = 3;
+
+// ---- the story, in seconds of story time (the clock pauses at each tap) ----
+// act 1: firework
+const LX = Math.round(COLS * 0.85), PAD = GROUND - 2.5, BY = 10;
+const LAUNCH = 1.0, BOOM = 2.8, ZOOM_AT = 4.5, ZOOM_LEN = 3, IGNITE = 7.4;
+// act 2: Santa
+const SANTA_T0 = 8.3, SANTA_DUR = 5;
+// act 3: present and letter
+const GIFT_ZOOM_AT = 14.5, GIFT_ZOOM_LEN = 2.5, GZ = 5;
+const SHAKE = 17.0, POP = 17.7, RISE = 18.4, FLAP = 20.0, SLIDE = 20.7, GROW = 21.5, TYPE = 22.4, TYPE_CPS = 18, FOLD = 30.5;
+// act 4: the boy, the girl, going home
+const OUT_AT = 31.3, OUT_LEN = 2.5, HEARTS_AT = 33.0, OZ = 2.2, OCX = 112, OCY = 54;
+const GIRL_IN = 34.5, GIRL_STOP = 36.8, GIRL_SAYS = 37.0, LEAVE = 40.5;
+// act 5: the cottage and the kitchen
+const HOUSE_AT = 42.5, WALK_HOME = 42.9, DOOR_OPEN = 45.4, WIN_ZOOM = 45.8, WIN_LEN = 2.5;
+const ROOM_AT = 48.5, BOY_SAYS = 50.0, END = 55;
+
+const GATES = [
+  { at: LAUNCH - 0.01, say: '点击屏幕，点燃烟花' },
+  { at: SHAKE, say: '点一下礼物' },
+  { at: FLAP, say: '点一下，打开这封信' },
+  { at: FOLD - 0.1, say: '读完了吗？点一下继续' },
+];
+
+const LETTER_TEXT = [
+  "亲爱的宝贝：",
+  "",
+  "无论雪景多么美丽，烟花多么绚烂，",
+  "没有你，一切都空空荡荡、黯然失色；",
+  "有你在身边，世界才有了颜色。",
+  "",
+  "你永远是我的中心，",
+  "是我一生的挚爱。",
+  "眼前的这一切，也是我们的未来。",
+  "",
+  "我爱你，圣诞快乐！",
+  "—— Sean",
+];
+const LETTER_RED = 10, LETTER_SIGN = 11;
+
+const N = COLS * ROWS;
+const B = new Float32Array(N), R = new Float32Array(N), G = new Float32Array(N), Bl = new Float32Array(N);
+const S = new Uint8Array(N);                // cells covered by a snowflake
+const OC = new Uint16Array(N), OF = new Int32Array(N), OB = new Int32Array(N);   // overlay: char, ink, paper (-1 none)
+let BIG = [];                               // large text drawn over everything
+
+const hash = (x, y) => { const h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return h - Math.floor(h); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const ease = p => p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+const easeOut = p => 1 - (1 - p) ** 3;
+const lerp = (a, b, p) => a + (b - a) * p;
+const span = (t, a, b) => clamp((t - a) / (b - a), 0, 1);
+const rgb = (r, g, b) => (r << 16) | (g << 8) | b;
+const hex = v => '#' + v.toString(16).padStart(6, '0');
+
+const LIGHTS = [[255, 70, 70], [255, 210, 80], [90, 170, 255], [255, 120, 220]];
+const ORN = Array.from({ length: 24 }, (_, i) => {
+  const k = 4 + hash(i, 1) * (TH - 6), half = k * 0.6 + ((k % TIER) / TIER) * 6;
+  return { x: TX + (hash(i, 2) * 2 - 1) * half * 0.8, y: TY + k,
+           c: [[230, 50, 60], [255, 200, 70], [80, 150, 255], [225, 225, 240]][i % 4] };
+});
+
+const GOLD = [[255, 210, 110], [255, 180, 60], [255, 240, 190]];
+const RED = [[255, 80, 80], [255, 150, 120], [255, 220, 200]];
+const GREEN = [[110, 255, 150], [200, 255, 190], [60, 220, 120]];
+const BLUE = [[110, 170, 255], [190, 220, 255], [150, 120, 255]];
+const PINK = [[255, 120, 210], [255, 190, 235], [210, 120, 255]];
+const WHITE = [[255, 250, 225], [255, 225, 140]];
+
+const GIFTS = [
+  { x: TX - 11, w: 4, h: 4, box: [205, 40, 50], rib: [255, 205, 80], main: true },
+  { x: TX + 10, w: 3, h: 3, box: [60, 110, 220], rib: [235, 235, 245] },
+  { x: TX + 17, w: 2, h: 2, box: [50, 170, 90], rib: [255, 90, 90] },
+];
+const GIFT = GIFTS[0], GIFT_TOP = GROUND + 0.5 - GIFT.h, GCY = GROUND - 5;
+
+const EVENTS = [
+  { t: IGNITE, x: STAR.x, y: STAR.y, n: 70, s: 7, pal: WHITE, now: true },     // star lights up
+  { t: 8.8, x: COLS * 0.12, y: 26, n: 90, s: 9, pal: RED },
+  { t: 9.8, x: COLS * 0.88, y: 24, n: 90, s: 9, pal: GREEN },
+  { t: 11.0, x: COLS * 0.16, y: 30, n: 80, s: 8, pal: BLUE },
+  { t: 12.0, x: COLS * 0.85, y: 28, n: 80, s: 8, pal: GOLD },
+  { t: 12.8, x: COLS * 0.1, y: 24, n: 90, s: 9, pal: PINK },
+  { t: 13.4, x: COLS * 0.9, y: 27, n: 90, s: 9, pal: RED, pal2: GOLD },
+  { t: POP, x: GIFT.x, y: GIFT_TOP, n: 120, s: 6, pal: GOLD, now: true },     // the present pops open
+];
+
+// ---- sprites: one letter per cell, looked up in a palette [r, g, b, brightness] ----
+const SANTA = [
+  "   WR             b b       b b ",
+  "  RRRR             bB        bB ",
+  "  FFWW       BBBBBBBN  BBBBBBBN ",
+  "RRRRWWRR  R--BBBBBB----BBBBBB   ",
+  "RRRRRRRRRRR  b  b  b   b  b  b  ",
+  " G  G   G                       ",
+  "GGGGGGGGGGGG                    ",
+];
+const SC = { W: [240, 240, 245, .85], R: [225, 45, 50, .85], F: [255, 200, 170, .75], B: [170, 110, 65, .8],
+             b: [140, 95, 60, .7], N: [255, 60, 60, 1], G: [255, 200, 80, .72], '-': [200, 170, 120, .45] };
+const SANTA_W = SANTA[0].length;
+const santaX = t => -SANTA_W + (COLS + SANTA_W + 4) * (t - SANTA_T0) / SANTA_DUR;
+const revealAt = x => SANTA_T0 + SANTA_DUR * (x + SANTA_W) / (COLS + SANTA_W + 4);
+
+const HEAD = [
+  "     HHHHHHH     ",
+  "    HHHHHHHHH    ",
+  "   HHHHHHHHHHH   ",
+  "   HHFFFFFFFHH   ",
+  "   HFFEFFFEFFH   ",
+  "    FFFFFFFFF    ",
+  "    FMFFFFFMF    ",
+  "    FFFmmmFFF    ",
+  "     FFFFFFF     ",
+  "       FFF       ",
+];
+const BOY_BODY = [
+  "   SSSSSSSSSSS   ",
+  "  SSSSLLSLLSSSS  ",
+  "  SShLLLLLLLhSS  ",
+  "  SShLLLLLLLhSS  ",
+  "  SSSSLLLLLSSSS  ",
+  "  SSSSSLLLSSSSS  ",
+  "   SSSSSLSSSSS   ",
+  "   SSSSSSSSSSS   ",
+  "    PPPPPPPPP    ",
+];
+const BOY_LEGS = [["    PPPP PPPP    ", "    PPPP PPPP    ", "    PPP   PPP    ", "   KKKK   KKKK   "],
+                  ["    PPPP PPPP    ", "   PPPP   PPPP   ", "   PPP     PPP   ", "  KKKK     KKKK  "]];
+const BOY = BOY_LEGS.map(l => [...HEAD, ...BOY_BODY, ...l]);                       // [standing, stride]
+const CHEF = [...["    WWWWWWWWW    ", "   WWWWWWWWWWW   ", "    WWWWWWWWW    "], ...HEAD,
+              ...BOY_BODY.map(r => r.replace(/L/g, 'S')), ...BOY_LEGS[0]];
+const BC = { H: [70, 45, 35, .5], F: [255, 205, 170, .78], E: [40, 30, 40, .3], M: [255, 130, 140, .7], m: [200, 70, 80, .6],
+             S: [40, 140, 90, .55], L: [255, 60, 95, .85], h: [255, 205, 170, .78], P: [60, 90, 170, .5], K: [45, 45, 55, .35],
+             W: [245, 245, 250, .82] };
+BC.L.pulse = true;
+
+const GIRL_TOP = [
+  "     HHHHHHH     ",
+  "    HHHHHHHHH    ",
+  "   HHHHHHHHHHH   ",
+  "  HHHFFFFFFFHHH  ",
+  "  HHFFEFFFEFFHH  ",
+  "  HHFFFFFFFFFHH  ",
+  "  HHFMFFFFFMFHH  ",
+  "  HHFFFmmmFFFHH  ",
+  "  HHHFFFFFFFHHH  ",
+  "  HHH  FFF  HHH  ",
+  "   WWWWWWWWWWW   ",
+  "  CCCCWWWWWCCCC  ",
+  "  CCCCCCCCCCCCC  ",
+  "  CCCCCCCCCCCCC  ",
+  "  CCCCCCCCCCCCC  ",
+  "  hCCCCCCCCCCCh  ",
+  "   CCCCCCCCCCC   ",
+  "   CCCCCCCCCCC   ",
+  "    CCCCCCCCC    ",
+];
+const GIRL = [["     LL   LL     ", "     LL   LL     ", "     LL   LL     ", "    KKK   KKK    "],
+              ["    LL     LL    ", "   LL       LL   ", "   LL       LL   ", "  KKK       KKK  "]].map(l => [...GIRL_TOP, ...l]);
+const GC = { H: [95, 55, 40, .55], F: [255, 210, 180, .8], E: [40, 30, 40, .3], M: [255, 130, 150, .72], m: [210, 70, 90, .6],
+             W: [245, 245, 250, .82], C: [235, 95, 125, .62], h: [255, 210, 180, .8], L: [60, 45, 70, .38], K: [130, 80, 50, .5] };
+
+const BOY_Y0 = GROUND - 22;
+
+const FONT = {
+  M: ["10001","11011","10101","10001","10001"], E: ["11111","10000","11110","10000","11111"],
+  R: ["11110","10001","11110","10100","10011"], Y: ["10001","01010","00100","00100","00100"],
+  C: ["01111","10000","10000","10000","01111"], H: ["10001","10001","11111","10001","10001"],
+  I: ["11111","00100","00100","00100","11111"], S: ["01111","10000","01110","00001","11110"],
+  T: ["11111","00100","00100","00100","00100"], A: ["01110","10001","11111","10001","10001"],
+};
+const TEXT = [];
+{
+  let cx = 0, letter = 0;
+  for (const ch of "MERRY CHRISTMAS") {
+    if (ch === ' ') { cx += 3; continue; }
+    FONT[ch].forEach((row, ry) => [...row].forEach((v, rx) => { if (v === '1') TEXT.push({ x: cx + rx, y: ry, l: letter }); }));
+    cx += 6; letter++;
+  }
+  const x0 = Math.round((COLS - (cx - 1)) / 2);
+  TEXT.forEach(p => { p.x += x0; p.y += 10; });
+}
+const LETTER = [[235, 60, 60], [255, 205, 80], [80, 210, 110]];
+
+// cottage and kitchen
+const HOUSE = { x0: 45, x1: 105, wallTop: 40, roofTop: 22 };
+const WIN_L = { x0: 52, x1: 66, y0: 45, y1: 56 }, WIN_R = { x0: 84, x1: 98, y0: 45, y1: 56 };
+const DOOR = { x0: 71, x1: 79, y0: 50 };
+const COOK = { x0: 40, y0: 30 }, SEAT = { x0: 109, y0: 31 };
+
+// ---- state ----
+let sparks = [], rockets = [], boomed = false, glittered = false, atHouse = false, atRoom = false;
+let onPad = true, shakeDX = 0, lidDX = 0, lidDY = 0, giftOpen = 0, FADE = 1, NOW = 0;
+let boyOn = false, girlOn = false, boyX = 104, girlX = 152, boyStep = 0, girlStep = 0;
+
+function burst(x, y, n, speed, pal) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = speed * (0.35 + 0.65 * Math.sqrt(Math.random()));
+    sparks.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s / ASPECT, age: 0,
+                  life: 1.4 + Math.random(), c: pal[Math.random() * pal.length | 0], flick: Math.random() < 0.35, g: 1 });
+  }
+}
+const spark = (x, y, vx, vy, life, c, flick = true, g = 1) => sparks.push({ x, y, vx, vy, age: 0, life, c, flick, g });
+
+function fire(e) {
+  if (e.now) { burst(e.x, e.y, e.n, e.s, e.pal); return; }
+  rockets.push({ x: e.x, y: GROUND, e });
+}
+
+const rocketY = t => PAD - (PAD - BY) * (1 - (1 - span(t, LAUNCH, BOOM)) ** 2);
+
+function camera(t) {
+  if (t >= ROOM_AT) return { z: 1.3 + 0.1 * ease(span(t, ROOM_AT, END)), cx: 82, cy: 40 };
+  if (t >= HOUSE_AT) {
+    const p = ease(span(t, WIN_ZOOM, WIN_ZOOM + WIN_LEN));
+    return { z: Math.pow(6, p), cx: lerp(COLS / 2, (WIN_L.x0 + WIN_L.x1) / 2, p), cy: lerp(ROWS / 2, (WIN_L.y0 + WIN_L.y1) / 2, p) };
+  }
+  if (t >= OUT_AT) {
+    const p = ease(span(t, OUT_AT, OUT_AT + OUT_LEN));
+    return { z: Math.pow(GZ, 1 - p) * Math.pow(OZ, p), cx: lerp(GIFT.x, OCX, p), cy: lerp(GCY, OCY, p) };
+  }
+  if (t >= GIFT_ZOOM_AT) {
+    const p = ease(span(t, GIFT_ZOOM_AT, GIFT_ZOOM_AT + GIFT_ZOOM_LEN));
+    return { z: Math.pow(GZ, p), cx: lerp(COLS / 2, GIFT.x, p), cy: lerp(ROWS / 2, GCY, p) };
+  }
+  if (t >= ZOOM_AT) {
+    const p = ease(span(t, ZOOM_AT, ZOOM_AT + ZOOM_LEN));
+    return { z: Math.pow(Z0, 1 - p), cx: lerp(LX, COLS / 2, p), cy: lerp(BY, ROWS / 2, p) };
+  }
+  return { z: Z0, cx: LX, cy: clamp(rocketY(t), BY, GROUND - 7) };    // follow the rocket up
+}
+
+// ---- world painters: each sets fb (brightness) and fr/fg/fbl (colour) for one world point ----
+let fb, fr, fg, fbl;
+const paint = (b, c) => { fb = b; fr = c[0]; fg = c[1]; fbl = c[2]; return true; };
+
+function glow(amount, c) {
+  if (amount <= 0.02) return;
+  const m = Math.min(1, amount * 1.5);
+  fb += amount; fr += (c[0] - fr) * m; fg += (c[1] - fg) * m; fbl += (c[2] - fbl) * m;
+}
+
+function sprite(spr, pal, x0, y0, wx, wy, scale = 1) {
+  const sx = Math.floor((wx - x0) / scale), sy = Math.floor((wy - y0) / scale);
+  if (sy < 0 || sy >= spr.length || sx < 0 || sx >= spr[sy].length) return false;
+  const c = pal[spr[sy][sx]];
+  return c ? paint(c[3] + (c.pulse ? 0.15 * Math.sin(NOW * 6) : 0), c) : false;
+}
+
+function sky(wx, wy, ix, iy, h) {
+  paint(0.12 + 0.1 * clamp(wy / ROWS, 0, 1) + 0.05 * hash(ix + 3, iy), [35, 50, 105]);
+  if (h > 0.985 && wy < GROUND - 6) paint(0.3 + 0.3 * (0.5 + 0.5 * Math.sin(NOW * (1.5 + h * 3) + h * 50)), [235, 235, 235]);
+}
+function snowGround(wx, wy, ix, iy) {
+  const gy = GROUND + 0.8 * Math.sin(wx * 0.12) + 0.5 * Math.sin(wx * 0.31 + 1);
+  return wy > gy && paint(0.42 + 0.1 * hash(ix + 9, iy), [200, 210, 235]);
+}
+
+function gift(wx, wy) {
+  for (const g of GIFTS) {
+    const gx = g.x + (g.main ? shakeDX : 0), top = GROUND + 0.5 - g.h, mid = top + g.h / 2;
+    if (Math.abs(wx - gx) <= g.w && wy >= top && wy < GROUND + 1) {
+      const rib = Math.abs(wx - gx) < 0.5 || Math.abs(wy - mid) < 0.4;
+      return paint(rib ? 0.72 : 0.5 + 0.08 * hash(Math.floor(wx), Math.floor(wy)), rib ? g.rib : g.box);
+    }
+    const lx = gx + (g.main ? lidDX : 0), ly = top - (g.main ? lidDY : 0);
+    if (wy >= ly - 1 && wy < ly && Math.abs(wx - lx) <= g.w + 0.4) {
+      const rib = Math.abs(wx - lx) < 0.5;
+      return paint(rib ? 0.75 : 0.6, rib ? g.rib : g.box);
+    }
+    if (wy >= ly - 2 && wy < ly - 1 && Math.abs(Math.abs(wx - lx) - 1) < 0.8) return paint(0.8, g.rib);   // bow
+  }
+  return false;
+}
+
+function treeScene(wx, wy, t, lit) {
+  const ix = Math.floor(wx), iy = Math.floor(wy), h = hash(ix, iy);
+  sky(wx, wy, ix, iy, h);
+
+  if (t < GIFT_ZOOM_AT) {                    // launcher tube, and the rocket waiting in it
+    if (Math.abs(wx - LX) < 1.6 && wy > PAD && wy < GROUND + 1) {
+      const band = Math.abs(wy - PAD - 1) < 0.5;
+      return paint(band ? 0.65 : 0.42, band ? [255, 200, 80] : [170, 40, 45]);
+    }
+    if (onPad && Math.abs(wx - LX) < 0.6 && wy > PAD - 4 && wy <= PAD) {
+      const tip = wy < PAD - 3.2, stripe = Math.floor(wy * 2) % 2;
+      return paint(tip ? 0.7 : stripe ? 0.75 : 0.55, tip ? [255, 220, 120] : stripe ? [240, 240, 240] : [240, 60, 60]);
+    }
+  }
+  if (boyOn && sprite(BOY[boyStep], BC, boyX, BOY_Y0, wx, wy)) return;
+  if (girlOn && sprite(GIRL[girlStep], GC, girlX, BOY_Y0, wx, wy)) return;
+  if (gift(wx, wy)) return;
+  if (snowGround(wx, wy, ix, iy)) return;
+  if (wy >= BASE && Math.abs(wx - TX) < 2.5) return paint(0.4 + 0.1 * h, [120, 75, 45]);
+
+  const k = wy - TY;
+  if (k >= 0 && wy < BASE) {
+    const tp = (k % TIER) / TIER, half = k * 0.6 + tp * 6, dx = wx - TX;
+    if (Math.abs(dx) <= half) {
+      paint(0.34 + 0.18 * hash(ix + 5, iy), [30, 115, 65]);
+      if (tp > 0.85 && hash(ix, iy + 3) > 0.4) paint(0.62, [225, 225, 225]);            // snow on each tier
+      const gv = ((k - dx * 0.35) % 9 + 9) % 9;
+      if (Math.abs(gv - 4.5) < 0.55) paint(0.6, [235, 190, 80]);                         // garland
+      if (h > 0.93) paint(0.45 + 0.5 * (0.5 + 0.5 * Math.sin(NOW * 3 + h * 40)), LIGHTS[(h * 1000 | 0) % 4]);
+      for (const o of ORN) {
+        if (Math.abs(wx - o.x) > 1.6 || Math.abs(wy - o.y) > 1) continue;
+        const d = Math.hypot(wx - o.x, (wy - o.y) * ASPECT);
+        if (d < 1.5) paint(0.8 - 0.25 * d / 1.5, o.c);
+      }
+    }
+  }
+
+  if (boyOn) glow(0.4 * (0.8 + 0.2 * Math.sin(NOW * 6)) * Math.exp(-Math.hypot(wx - boyX - 8.5, (wy - BOY_Y0 - 13) * ASPECT) / 5), [255, 90, 140]);
+  if (giftOpen > 0 && wy < GIFT_TOP)
+    glow(giftOpen * 0.6 * Math.exp(-(GIFT_TOP - wy) / 3) * Math.exp(-Math.max(0, Math.abs(wx - GIFT.x) - GIFT.w + 1)), [255, 215, 120]);
+
+  const sdx = wx - STAR.x, sdy = (wy - STAR.y) * ASPECT, sr = Math.hypot(sdx, sdy), sa = Math.atan2(sdy, sdx);
+  const shape = 3.4 * (0.42 + 0.58 * Math.pow(Math.abs(Math.cos(2.5 * (sa + Math.PI / 2))), 2.2));
+  if (sr < shape) return paint(lit > 0.5 && sr < 1.2 ? 1 : 0.32 + 0.68 * lit, lit > 0.5 && sr < 1.2 ? [255, 250, 220] : [255, 215, 90]);
+  if (lit > 0) glow(lit * (0.55 * Math.exp(-(sr - shape) / 4)
+    + 0.3 * Math.pow(Math.abs(Math.cos(4 * sa + NOW * 0.5)), 16) * Math.exp(-sr / 16)), [255, 220, 130]);
+}
+
+function houseScene(wx, wy, t) {
+  const ix = Math.floor(wx), iy = Math.floor(wy), h = hash(ix, iy);
+  sky(wx, wy, ix, iy, h);
+  if (t >= WALK_HOME && t < DOOR_OPEN) {     // the two of you walking up to the door, half size
+    const x0 = lerp(-12, 62, span(t, WALK_HOME, DOOR_OPEN)), step = Math.floor(NOW * 6) % 2;
+    if (sprite(BOY[step], BC, x0, GROUND - 11, wx, wy, 0.5) || sprite(GIRL[step], GC, x0 + 9, GROUND - 11, wx, wy, 0.5)) return;
+  }
+  for (const [tx, th] of [[18, 24], [30, 16], [126, 22], [138, 15]]) {          // pines on both sides
+    const k = wy - (GROUND - th);
+    if (k < 0 || wy >= GROUND) continue;
+    if (Math.abs(wx - tx) <= k * 0.45 + (k % 4) * 0.4) {
+      const snow = k % 4 >= 3 && hash(ix, iy + 1) > 0.4;
+      return paint(snow ? 0.6 : 0.32 + 0.12 * h, snow ? [225, 225, 235] : [30, 105, 65]);
+    }
+  }
+  if (wx >= 90 && wx < 95 && wy >= 24 && wy < 34) return paint(wy < 25.2 ? 0.6 : 0.42, wy < 25.2 ? [225, 225, 235] : [140, 70, 55]);
+  if (wy >= HOUSE.roofTop && wy < HOUSE.wallTop) {
+    const half = (wy - HOUSE.roofTop) / (HOUSE.wallTop - HOUSE.roofTop) * 34, d = Math.abs(wx - 75);
+    if (d <= half) {
+      const snow = wy < HOUSE.roofTop + 2.5 || d > half - 1.5;
+      return paint(snow ? 0.65 : 0.38 + 0.06 * (iy % 2), snow ? [230, 230, 240] : [150, 45, 45]);
+    }
+  }
+  if (Math.abs(wy - HOUSE.wallTop) < 0.6 && wx > 41 && wx < 109 && ix % 3 === 0)      // lights along the eaves
+    return paint(0.55 + 0.4 * (0.5 + 0.5 * Math.sin(NOW * 3 + ix)), LIGHTS[(ix / 3 | 0) % 4]);
+  if (wx >= HOUSE.x0 && wx < HOUSE.x1 && wy >= HOUSE.wallTop && wy < GROUND + 1) {
+    for (const w of [WIN_L, WIN_R]) {
+      if (wx < w.x0 || wx >= w.x1 || wy < w.y0 || wy >= w.y1) continue;
+      const frame = Math.abs(wx - (w.x0 + w.x1) / 2) < 0.5 || Math.abs(wy - (w.y0 + w.y1) / 2) < 0.5
+        || wx < w.x0 + 0.8 || wx >= w.x1 - 0.8 || wy < w.y0 + 0.8 || wy >= w.y1 - 0.8;
+      return paint(frame ? 0.45 : 0.78 + 0.06 * Math.sin(NOW * 4 + ix), frame ? [235, 235, 240] : [255, 185, 95]);
+    }
+    if (wx >= DOOR.x0 && wx < DOOR.x1 && wy >= DOOR.y0) {
+      if (t >= DOOR_OPEN) return paint(0.85, [255, 200, 110]);
+      if (Math.abs(wx - DOOR.x1 + 1.5) < 0.6 && Math.abs(wy - 57) < 0.6) return paint(0.8, [255, 205, 80]);
+      if (Math.abs(Math.hypot(wx - 75, (wy - 53.5) * ASPECT) - 2.2) < 0.7) return paint(0.55, [40, 150, 80]);   // wreath
+      return paint(0.33, [100, 60, 38]);
+    }
+    return paint(iy % 3 === 0 ? 0.3 : 0.4 + 0.05 * h, [130, 85, 55]);
+  }
+  if (snowGround(wx, wy, ix, iy)) {
+    if (wx > 45 && wx < 105) glow(0.25 * Math.exp(-(wy - GROUND) / 2), [255, 190, 110]);   // window light on the snow
+    return;
+  }
+}
+
+function roomScene(wx, wy, t) {
+  const ix = Math.floor(wx), iy = Math.floor(wy), h = hash(ix, iy);
+  const ly = 5 + 2 * Math.sin(wx * 0.09);                                       // string lights
+  if (Math.abs(wy - ly) < 0.5) return ix % 5 === 0
+    ? paint(0.6 + 0.35 * (0.5 + 0.5 * Math.sin(NOW * 3 + ix)), LIGHTS[(ix / 5 | 0) % 4]) : paint(0.25, [40, 90, 50]);
+  if (wx >= 58 && wx < 92 && wy >= 10 && wy < 32) {                             // window, snowing outside
+    const frame = wx < 59 || wx >= 91 || wy < 11 || wy >= 31 || Math.abs(wx - 75) < 0.5 || Math.abs(wy - 21) < 0.5;
+    if (frame) return paint(0.42, [120, 75, 45]);
+    if (hash(ix, Math.floor(wy - NOW * 5 - hash(ix, 0) * 30)) > 0.94) return paint(0.55, [230, 235, 255]);
+    return paint(0.15 + 0.03 * h, [30, 45, 95]);
+  }
+  if (sprite(CHEF, BC, COOK.x0, COOK.y0, wx, wy)) return;
+  if (wx >= 30 && wx < 40 && wy >= 37.6 && wy < 40) return paint(0.4, [90, 90, 100]);            // pan
+  if (wx >= 40 && wx < 45 && wy >= 38.5 && wy < 39.3) return paint(0.35, [60, 40, 30]);          // handle
+  if (wx >= 31 && wx < 39 && wy >= 40 && wy < 40.8) return paint(0.7 + 0.25 * Math.sin(NOW * 20 + ix), [255, 140, 40]);   // flame
+  if (wx >= 4 && wx < 56 && wy >= 40 && wy < 54) {                               // counter and stove
+    if (wy < 41.5) return paint(wx >= 22 && wx < 46 ? 0.25 : 0.55, wx >= 22 && wx < 46 ? [50, 50, 55] : [205, 205, 210]);
+    return paint(ix % 13 === 0 || Math.abs(wy - 46) < 0.4 ? 0.22 : 0.36, [130, 85, 55]);
+  }
+  if (wx >= 92 && wx < 142 && wy >= 45 && wy < 47.5)                             // tablecloth
+    return paint(0.55, ((ix >> 1) + iy) % 2 ? [220, 50, 60] : [240, 240, 240]);
+  if ((Math.abs(wx - 96) < 1 || Math.abs(wx - 138) < 1) && wy >= 47.5 && wy < 62) return paint(0.3, [110, 70, 45]);
+  for (const cx of [100, 134]) {                                                  // candles
+    if (Math.abs(wx - cx) < 0.6 && wy >= 41 && wy < 45) return paint(0.7, [245, 240, 225]);
+    if (Math.abs(wx - cx) < 0.8 && wy >= 39.4 && wy < 41) return paint(0.85 + 0.15 * Math.sin(NOW * 15 + cx), [255, 190, 70]);
+  }
+  for (const px of [110, 124]) if (Math.hypot(wx - px, (wy - 44.6) * 4) < 3) return paint(0.75, [245, 245, 245]);   // plates
+  if (sprite(GIRL[0], GC, SEAT.x0, SEAT.y0, wx, wy)) return;
+  if (wy >= 54) return paint(iy % 3 === 0 ? 0.32 : 0.42 + 0.04 * h, [150, 95, 60]);              // floor
+  paint(ix % 6 === 0 ? 0.42 : 0.36, [205, 145, 95]);                                              // wallpaper
+  for (const cx of [100, 134]) glow(0.3 * Math.exp(-Math.hypot(wx - cx, (wy - 40) * ASPECT) / 6), [255, 190, 90]);
+}
+
+function setCell(x, y, b, c) {
+  if (x < 0 || x >= COLS || y < 0 || y >= ROWS) return;
+  const i = y * COLS + x;
+  B[i] = b; R[i] = c[0]; G[i] = c[1]; Bl[i] = c[2];
+}
+
+// ---- overlay: real characters on paper, in screen cells ----
+function ov(x, y, ch, ink, paper = -1) {
+  x = Math.round(x); y = Math.round(y);
+  if (x < 0 || x >= COLS || y < 0 || y >= ROWS) return;
+  const i = y * COLS + x;
+  OC[i] = ch.charCodeAt(0); OF[i] = ink; OB[i] = paper;
+}
+const EP = rgb(242, 236, 222), EL = rgb(150, 60, 55), SEAL = rgb(200, 30, 40);
+const PP = rgb(250, 244, 228), PL = rgb(190, 165, 130);
+
+function envelopeBack(cx, cy, w, h, flap) {
+  if (flap >= 0) return;
+  const x0 = Math.round(cx - w / 2), x1 = x0 + Math.round(w) - 1, y0 = Math.round(cy - h / 2), mx = (x0 + x1) / 2;
+  for (let x = x0; x <= x1; x++) {
+    const ly = Math.round(y0 + (1 - Math.abs(x - mx) / (mx - x0)) * flap);
+    for (let y = ly; y < y0; y++) ov(x, y, y === ly ? (x < mx ? '/' : '\\') : ' ', EL, EP);
+  }
+}
+
+function envelopeFront(cx, cy, w, h, flap, clipY) {
+  const x0 = Math.round(cx - w / 2), x1 = x0 + Math.round(w) - 1, y0 = Math.round(cy - h / 2), y1 = y0 + Math.round(h) - 1, mx = (x0 + x1) / 2;
+  for (let y = y0; y <= y1 && y < clipY; y++) for (let x = x0; x <= x1; x++)
+    ov(x, y, (y === y0 || y === y1) ? ((x === x0 || x === x1) ? '+' : '-') : ((x === x0 || x === x1) ? '|' : ' '), EL, EP);
+  for (let x = x0 + 1; x < x1; x++) {
+    const f = 1 - Math.abs(x - mx) / (mx - x0);
+    const fy = Math.round(y1 - f * h * 0.45);
+    if (fy < clipY && fy > y0) ov(x, fy, x < mx ? '/' : '\\', EL, EP);
+    const ty = Math.round(y0 + f * flap);
+    if (flap > 0 && ty < clipY && ty > y0) ov(x, ty, x < mx ? '\\' : '/', EL, EP);
+  }
+  if (flap > h * 0.3) {
+    const sy = Math.round(y0 + flap);
+    if (sy < clipY) for (let dx = -1; dx <= 1; dx++) ov(mx + dx, sy, '@', SEAL, EP);
+  }
+}
+
+function paper(cx, y0, w, h, ink = PL, fill = PP) {
+  const x0 = Math.round(cx - w / 2), x1 = x0 + Math.round(w) - 1, ya = Math.round(y0), y1 = ya + Math.round(h) - 1;
+  for (let y = ya; y <= y1; y++) for (let x = x0; x <= x1; x++)
+    ov(x, y, (y === ya || y === y1) ? '-' : (x === x0 || x === x1) ? '|' : ' ', ink, fill);
+  return x0;
+}
+
+function letterScene(t) {
+  const r = easeOut(span(t, RISE, RISE + 1.4));
+  const ew = lerp(20, 44, r), eh = lerp(8, 18, r), ecx = COLS / 2, ecy = lerp(46, 24, r);
+  const flap = lerp(eh * 0.55, -eh * 0.6, ease(span(t, FLAP, FLAP + 0.7)));
+  const slide = easeOut(span(t, SLIDE, SLIDE + 0.8)), grow = ease(span(t, GROW, GROW + 0.8));
+  const ey0 = Math.round(ecy - eh / 2);
+
+  if (grow < 0.35) envelopeBack(ecx, ecy, ew, eh, flap);
+  if (t >= SLIDE) {
+    const fold = 1 - ease(span(t, FOLD, FOLD + 0.8));
+    if (fold < 0.03) return;
+    const ph = lerp(2, 15, slide);
+    const pH = lerp(ph, 40, grow) * fold, pw = lerp(ew - 6, 76, grow) * Math.max(fold, 0.3);
+    const pTop = lerp(ey0 - ph + 2, 16, grow) + 20 * (1 - fold);
+    const x0 = paper(ecx, pTop, pw, pH);
+    if (t >= TYPE && t < FOLD) {
+      let left = Math.floor((t - TYPE) * TYPE_CPS);
+      LETTER_TEXT.forEach((line, l) => {
+        if (left <= 0) return;
+        const s = line.slice(0, left); left -= line.length + 1;
+        BIG.push({ x: l === LETTER_SIGN ? x0 + pw - 6 : x0 + 5, y: pTop + 3 + l * 3, s: s + (left < 0 ? '_' : ''),
+                   c: l === LETTER_RED ? '#b0302a' : '#3a2c28', right: l === LETTER_SIGN });
+      });
+    }
+  }
+  if (grow < 0.35) envelopeFront(ecx, ecy, ew, eh, flap, t < RISE + 1 ? 44 : ROWS);
+}
+
+function bubble(wx, wy, text, cam) {          // speech bubble above a world point
+  ctx.font = `600 26px ${CJK}`;
+  const sx = (wx - cam.cx) * cam.z + COLS / 2, sy = (wy - cam.cy) * cam.z + ROWS / 2;
+  const w = Math.ceil(ctx.measureText(text).width / CW) + 5, h = 5;
+  const x0 = clamp(Math.round(sx - w / 2), 1, COLS - w - 1), y0 = Math.max(1, Math.round(sy) - h - 2);
+  paper(x0 + w / 2, y0, w, h, rgb(220, 120, 150), rgb(255, 250, 252));
+  ov(clamp(sx, x0 + 2, x0 + w - 3), y0 + h, 'V', rgb(220, 120, 150));
+  BIG.push({ x: x0 + 2.5, y: y0 + 1.3, s: text, c: '#c2334f' });
+}
+
+function hearts(ox, oy, cam, rise) {          // pink hearts floating up from a world point
+  for (let k = 0; k < 9; k++) {
+    const ph = (NOW * 0.35 + k / 9) % 1, a = Math.sin(ph * Math.PI);
+    const wx = ox + Math.sin(k * 2.3 + NOW * 1.5) * 2 + (k % 2 ? 1 : -1) * (2 + k % 3) * ph * 3;
+    const wy = oy - 2 - ph * rise;
+    const c = [[255, 90, 130], [255, 150, 190], [255, 60, 90]][k % 3];
+    BIG.push({ x: (wx - cam.cx) * cam.z + COLS / 2, y: (wy - cam.cy) * cam.z + ROWS / 2, s: '\u2665',
+               c: `rgba(${c},${a.toFixed(2)})`, size: 24 + (k % 3) * 8 });
+  }
+}
+
+const FLAKES = Array.from({ length: 170 }, () => {
+  const s = Math.random();
+  return { x: Math.random() * COLS, y: Math.random() * ROWS, v: 2 + s * 5, s, p: Math.random() * 6 };
+});
+
+function scene(t, dt) {
+  if (t >= HOUSE_AT && !atHouse) { atHouse = true; sparks = []; rockets = []; }
+  if (t >= ROOM_AT && !atRoom) { atRoom = true; sparks = []; }
+
+  onPad = t < LAUNCH;
+  shakeDX = gate && gate.at === SHAKE ? Math.sin(NOW * 30) * 0.25 * (Math.sin(NOW * 2.5) > 0.4)   // wobbles while waiting
+          : t > SHAKE && t < POP ? Math.sin(t * 45) * 0.35 : 0;
+  const lp = span(t, POP, POP + 0.8);
+  lidDY = 16 * (1 - (1 - lp) ** 2); lidDX = 9 * lp; giftOpen = span(t, POP, POP + 0.5);
+
+  // act 4 people
+  const leave = ease(span(t, LEAVE, LEAVE + 2));
+  boyOn = t >= FOLD && t < HOUSE_AT; girlOn = t >= GIRL_IN && t < HOUSE_AT;
+  boyX = 104 + 34 * leave;
+  girlX = t < GIRL_STOP ? lerp(152, 124, span(t, GIRL_IN, GIRL_STOP)) : 124 + 34 * leave;
+  const stride = Math.floor(NOW * 6) % 2;
+  boyStep = t > LEAVE && t < LEAVE + 2 ? stride : 0;
+  girlStep = (t > GIRL_IN && t < GIRL_STOP) || (t > LEAVE && t < LEAVE + 2) ? stride : 0;
+
+  // act 1: the big firework
+  if (t > 0.3 && t < LAUNCH) spark(LX + 1.2, PAD - 0.2, Math.random() * 3, -Math.random() * 3, 0.35, [255, 200, 120]);   // fuse
+  if (t >= LAUNCH && t < BOOM) {
+    const y = rocketY(t);
+    for (let k = 0; k < 9; k++) spark(LX + (Math.random() - 0.5) * 0.8, y + 0.8, (Math.random() - 0.5) * 2.5, 2 + Math.random() * 3, 1.0, [255, 190, 110]);
+    for (let k = 0; k < 3; k++) spark(LX, y - k * 0.4, 0, 0, 0.05, [255, 250, 230], false);
+  }
+  if (!boomed && t >= BOOM) {
+    boomed = true;
+    burst(LX, BY, 380, 27, GOLD); burst(LX, BY, 200, 16, RED); burst(LX, BY, 90, 6, WHITE);
+  }
+  if (!glittered && t >= BOOM + 0.7) {
+    glittered = true;
+    for (let k = 0; k < 160; k++) {
+      const a = Math.random() * Math.PI * 2, r = 16 * Math.sqrt(Math.random());
+      spark(LX + Math.cos(a) * r, BY + Math.sin(a) * r / ASPECT, 0, 1, 0.3 + Math.random() * 0.6, WHITE[k % 2]);
+    }
+  }
+  for (const e of EVENTS) if (!e.done && t >= e.t && t < HOUSE_AT) { e.done = true; fire(e); }
+  rockets = rockets.filter(r => {
+    r.y -= 26 * dt;
+    spark(r.x + (Math.random() - 0.5) * 0.4, r.y + 0.6, Math.random() - 0.5, Math.random() * 2, 0.5, [255, 190, 120]);
+    if (r.y > r.e.y) return true;
+    burst(r.x, r.y, r.e.n, r.e.s, r.e.pal);
+    if (r.e.pal2) burst(r.x, r.y, r.e.n * 0.5 | 0, r.e.s * 0.6, r.e.pal2);
+    return false;
+  });
+
+  // act 2: Santa's sparkle trail (Santa is out between the zooms, when world and screen cells match)
+  const santaOut = t >= SANTA_T0 && t < SANTA_T0 + SANTA_DUR;
+  const sx = Math.round(santaX(t)), sy = Math.round(3 + Math.sin(t * 3) * 0.8);
+  if (santaOut) for (let k = 0; k < 2; k++) spark(sx + 1, sy + 5, -3 - Math.random() * 3, 1 + Math.random(), 0.8, GOLD[k]);
+
+  // chimney smoke and kitchen steam drift up
+  if (atHouse && !atRoom && Math.random() < 0.5) spark(92.5, 23, (Math.random() - 0.3) * 1.5, -3, 2, [170, 170, 180], false, -0.2);
+  if (atRoom && Math.random() < 0.6) spark(31 + Math.random() * 8, 37, (Math.random() - 0.5), -3, 1.6, [235, 235, 240], false, -0.3);
+
+  sparks = sparks.filter(p => {
+    const drag = 1 - 1.2 * dt;
+    p.vx *= drag; p.vy = p.vy * drag + 5 * dt * p.g;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.age += dt;
+    return p.age < p.life;
+  });
+
+  // the world, seen through the camera
+  const cam = camera(t), { z, cx, cy } = cam, lit = span(t, IGNITE, IGNITE + 0.6);
+  const world = atRoom ? roomScene : atHouse ? houseScene : treeScene;
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    world(cx + (x + 0.5 - COLS / 2) / z, cy + (y + 0.5 - ROWS / 2) / z, t, lit);
+    const i = y * COLS + x;
+    B[i] = fb; R[i] = clamp(fr, 0, 255); G[i] = clamp(fg, 0, 255); Bl[i] = clamp(fbl, 0, 255);
+  }
+
+  // "MERRY CHRISTMAS", written as the sleigh passes; fades before the dive to the present
+  const tf = span(t, GIFT_ZOOM_AT, GIFT_ZOOM_AT - 0.5);
+  if (t >= SANTA_T0 && tf > 0) for (const p of TEXT) {
+    const age = t - revealAt(p.x);
+    if (age < 0) continue;
+    const g = Math.exp(-age * 3), c = LETTER[p.l % 3];
+    setCell(p.x, p.y, (0.93 + 0.07 * g) * tf, c.map(v => (v + (255 - v) * g) * (0.85 + 0.15 * Math.sin(t * 5 + p.x * 1.3 + p.y))));
+  }
+  if (santaOut) {
+    const gallop = Math.floor(t * 8) % 2;
+    SANTA.forEach((row, r) => [...row].forEach((ch, c) => {
+      const s = SC[ch];
+      if (s) setCell(sx + c + (r === 4 && c >= 12 ? gallop : 0), sy + r, s[3], s);
+    }));
+  }
+
+  // sparks glow onto the cells around them, bigger when zoomed in
+  const rx = Math.max(0.6, 0.5 * z), ry = Math.max(0.5, 0.5 * z / ASPECT);
+  for (const p of sparks) {
+    let a = Math.pow(1 - p.age / p.life, 1.2) * (p.g < 0 ? 0.45 : 1);
+    if (p.flick) a *= 0.5 + 0.5 * Math.sin(p.age * 40);
+    if (a < 0.02) continue;
+    const px = (p.x - cx) * z + COLS / 2, py = (p.y - cy) * z + ROWS / 2;
+    for (let y = Math.max(0, Math.floor(py - ry)); y <= Math.min(ROWS - 1, Math.floor(py + ry)); y++)
+      for (let x = Math.max(0, Math.floor(px - rx)); x <= Math.min(COLS - 1, Math.floor(px + rx)); x++) {
+        const d = ((x + 0.5 - px) / rx) ** 2 + ((y + 0.5 - py) / ry) ** 2;
+        if (d >= 1) continue;
+        const add = a * (1 - d * 0.6), i = y * COLS + x, m = Math.min(1, add * 1.5);
+        B[i] += add; R[i] += (p.c[0] - R[i]) * m; G[i] += (p.c[1] - G[i]) * m; Bl[i] += (p.c[2] - Bl[i]) * m;
+      }
+  }
+
+  // paper things on top: the letter, speech bubbles, hearts
+  OC.fill(0); OB.fill(-1); BIG = [];
+  if (t >= RISE && t < FOLD + 0.8) letterScene(t);
+  if (t >= HEARTS_AT && t < LEAVE) hearts(boyX + 19, BOY_Y0 + 13, cam, 22);
+  if (t >= GIRL_SAYS && t < LEAVE) bubble(girlX + 8.5, BOY_Y0, '宝贝，外面好冷，我们回家吧～', cam);
+  if (t >= BOY_SAYS) bubble(COOK.x0 + 8.5, COOK.y0, '宝贝，圣诞快乐！\u2665', cam);
+  if (t >= BOY_SAYS + 1) hearts(84, 40, cam, 26);
+
+  // fades between scenes
+  FADE = Math.min(1, t / 0.4);
+  if (t >= HOUSE_AT - 0.5 && t < HOUSE_AT) FADE = 1 - span(t, HOUSE_AT - 0.5, HOUSE_AT);
+  if (t >= HOUSE_AT && t < HOUSE_AT + 0.5) FADE = span(t, HOUSE_AT, HOUSE_AT + 0.5);
+  if (t >= ROOM_AT - 0.5 && t < ROOM_AT) FADE = 1 - span(t, ROOM_AT - 0.5, ROOM_AT);
+  if (t >= ROOM_AT && t < ROOM_AT + 0.5) FADE = span(t, ROOM_AT, ROOM_AT + 0.5);
+  if (FADE < 1) for (let i = 0; i < N; i++) B[i] *= FADE;
+
+  // snowfall, outdoors only
+  S.fill(0);
+  if (FADE < 0.5 || atRoom) return;
+  const wind = Math.sin(NOW * 0.4) * 1.5;
+  for (const fl of FLAKES) {
+    fl.y += fl.v * dt;
+    fl.x += (wind + Math.sin(fl.p + NOW * 1.3) * 0.8) * dt;
+    if (fl.y >= ROWS) { fl.y = 0; fl.x = Math.random() * COLS; }
+    fl.x = (fl.x + COLS) % COLS;
+    S[(fl.y | 0) * COLS + (fl.x | 0)] = fl.s > 0.6 ? 2 : 1;
+  }
+}
+
+function paintScene() {
+  ctx.fillStyle = '#06080d';
+  ctx.fillRect(0, 0, W, SCENE_H);
+  ctx.font = 'bold 12px Menlo, Consolas, "Courier New", monospace';
+  ctx.textBaseline = 'top'; ctx.textAlign = 'left';
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    const i = y * COLS + x;
+    if (OC[i] || OB[i] >= 0) continue;
+    if (S[i]) {
+      ctx.fillStyle = S[i] === 2 ? '#f2f5ff' : '#9aa5bd';
+      ctx.fillText(S[i] === 2 ? '*' : '.', x * CW, y * CH);
+      continue;
+    }
+    const b = B[i], idx = Math.min(RL - 1, (b * RL) | 0);
+    if (idx <= 0) continue;
+    const k = 0.4 + 0.6 * Math.min(1, b);
+    ctx.fillStyle = `rgb(${R[i] * k | 0},${G[i] * k | 0},${Bl[i] * k | 0})`;
+    ctx.fillText(RAMP[idx], x * CW, y * CH);
+  }
+  ctx.globalAlpha = FADE;
+  for (let i = 0; i < N; i++) {
+    if (!OC[i] && OB[i] < 0) continue;
+    const x = (i % COLS) * CW, y = Math.floor(i / COLS) * CH;
+    if (OB[i] >= 0) { ctx.fillStyle = hex(OB[i]); ctx.fillRect(Math.floor(x), y, Math.ceil(CW) + 1, CH + 1); }
+    if (OC[i] && OC[i] !== 32) { ctx.fillStyle = hex(OF[i]); ctx.fillText(String.fromCharCode(OC[i]), x, y); }
+  }
+  for (const b of BIG) {
+    ctx.font = b.size ? `${b.size}px sans-serif` : `600 26px ${CJK}`;
+    ctx.fillStyle = b.c; ctx.textAlign = b.right ? 'right' : 'left'; ctx.fillText(b.s, b.x * CW, b.y * CH);
+  }
+  ctx.globalAlpha = 1; ctx.textAlign = 'center';
+
+  if (gate) {                                  // tap prompt
+    const a = 0.65 + 0.35 * Math.sin(NOW * 3);
+    ctx.font = `600 30px ${CJK}`;
+    const w = ctx.measureText(gate.say).width + 56;
+    ctx.fillStyle = `rgba(10,12,20,${0.7 * a})`;
+    ctx.beginPath(); ctx.roundRect ? ctx.roundRect(W / 2 - w / 2, SCENE_H - 92, w, 54, 27) : ctx.rect(W / 2 - w / 2, SCENE_H - 92, w, 54); ctx.fill();
+    ctx.fillStyle = `rgba(255,220,235,${a})`;
+    ctx.fillText(gate.say, W / 2, SCENE_H - 80);
+  }
+  ctx.textAlign = 'left';
+}
+
+// ---- story clock: runs on its own, pauses at each tap prompt ----
+const again = document.getElementById('again'), msg = document.getElementById('msg');
+let story = 0, gate = null, gi = 0;
+
+function tap() {
+  if (!gate) return;
+  gate = null; gi++; msg.textContent = '';
+}
+function reset() {
+  story = 0; gi = 0; gate = null; sparks = []; rockets = [];
+  boomed = glittered = atHouse = atRoom = false;
+  EVENTS.forEach(e => e.done = false);
+  again.hidden = true; cv.focus();
+}
+cv.addEventListener('click', tap);
+cv.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); tap(); } });
+again.addEventListener('click', reset);
+
+function step(dt) {
+  NOW += dt;
+  if (!gate) {
+    const g = GATES[gi];
+    if (g && story + dt >= g.at) { story = g.at; gate = g; msg.textContent = g.say; }
+    else story = Math.min(END, story + dt);
+  }
+  scene(story, dt);
+  paintScene();
+  if (story >= END && again.hidden) { again.hidden = false; msg.textContent = '故事结束了，可以再看一次'; }
+}
+
+let last = performance.now();
+function loop(now) { step(Math.min(0.1, (now - last) / 1000)); last = now; requestAnimationFrame(loop); }
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
